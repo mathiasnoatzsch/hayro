@@ -10,6 +10,8 @@ mod dct;
 mod dct_strips;
 #[cfg(feature = "images")]
 mod jbig2;
+#[cfg(all(feature = "images", feature = "std"))]
+mod jpeg_restart;
 #[cfg(feature = "images")]
 mod jpx;
 mod lzw_flate;

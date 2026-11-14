@@ -94,6 +94,10 @@ pub struct InterpreterSettings {
     pub warning_sink: WarningSinkFn,
     /// Which parts of a page should be rendered.
     pub render_content: RenderContent,
+    /// A cache for decoded image data that is kept across renders, for
+    /// example one per document in a viewer. Only used for partially decoded
+    /// images (see `RasterImage::with_rgba_region`).
+    pub image_cache: Option<hayro_syntax::image_cache::ImageCache>,
 }
 
 impl Default for InterpreterSettings {
@@ -112,6 +116,7 @@ impl Default for InterpreterSettings {
             cmap_resolver: Arc::new(|_| None),
             warning_sink: Arc::new(|_| {}),
             render_content: RenderContent::all(),
+            image_cache: None,
         }
     }
 }

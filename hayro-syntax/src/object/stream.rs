@@ -56,6 +56,10 @@ pub struct ImageDecodeParams {
     /// image as `[x0, y0, x1, y1]`. This is only a hint: decoders may return a
     /// larger part or the whole image, see [`ImageData::region`].
     pub region: Option<[u32; 4]>,
+    /// A cache that keeps decoded data across calls (see
+    /// [`ImageCache`](crate::image_cache::ImageCache)). Only used together
+    /// with `region`.
+    pub cache: Option<crate::image_cache::ImageCache>,
 }
 
 impl<'a> Stream<'a> {

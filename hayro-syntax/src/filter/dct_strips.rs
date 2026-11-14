@@ -12,9 +12,11 @@
 //! Whenever the file does not fit this scheme or anything fails, `decode`
 //! returns `None` and the regular decoder takes over.
 
+use crate::image_cache::image_key;
 use crate::object::Dict;
 use crate::object::dict::keys::COLOR_TRANSFORM;
 use crate::object::stream::{FilterResult, ImageColorSpace, ImageData, ImageDecodeParams};
+use crate::sync::Arc;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -42,7 +44,26 @@ pub(crate) fn decode(
     }
 
     image_params.region?;
-    let jpeg = Layout::parse(data)?;
+    let cache = image_params.cache.as_ref();
+    let image_key = image_key(data);
+    // Without restart markers: transcode once (only with a cache, so that
+    // the work is not repeated on every render).
+    let transcoded;
+    let jpeg = match Layout::parse(data) {
+        Some(layout) => layout,
+        None => {
+            let cache = cache?;
+            transcoded = match cache.transcoded(image_key) {
+                Some(t) => t,
+                None => {
+                    let t = Arc::new(super::jpeg_restart::transcode(data).unwrap_or_default());
+                    cache.put_transcoded(image_key, t.clone());
+                    t
+                }
+            };
+            Layout::parse(&transcoded)?
+        }
+    };
     let (w, h) = (jpeg.width as u32, jpeg.height as u32);
     if w != image_params.width || h != image_params.height {
         return None;
@@ -71,28 +92,50 @@ pub(crate) fn decode(
         return None;
     }
 
-    // Split into chunks; every chunk except the last has a multiple of `rpi`
-    // rows, and `rpi` (8 or 16) is divisible by `den`, so the scaled chunks
-    // fit together without gaps.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let count = last - first;
-    let per_chunk = count.div_ceil(threads * 3).max(4);
-    let chunks: Vec<Range<usize>> = (first..last)
-        .step_by(per_chunk)
-        .map(|s| s..(s + per_chunk).min(last))
-        .collect();
-
-    // Every chunk is decoded straight into its part of the output.
     let out_width = w.div_ceil(den);
     let row_len = out_width as usize * jpeg.components;
-    let out_height: usize = chunks.iter().map(|r| jpeg.out_rows(r, den)).sum();
+    // Rows of interval `i` and its offset in the output (all intervals but the
+    // last have `rpi / den` rows, `rpi` (8 or 16) is divisible by `den`).
+    let rows_of = |i: usize| jpeg.out_rows(&(i..i + 1), den);
+    let offset = |i: usize| (i - first) * (rpi / den) as usize;
+    let out_height = offset(last - 1) + rows_of(last - 1);
     let mut out = vec![0_u8; out_height * row_len];
+
+    // Intervals that are cached are copied, the others decoded.
+    let strip_key = |i: usize| (image_key, den, i as u32);
+    let mut missing = Vec::new();
+    for i in first..last {
+        let start = offset(i) * row_len;
+        let len = rows_of(i) * row_len;
+        match cache.and_then(|c| c.strip(strip_key(i))) {
+            Some(strip) if strip.len() == len => out[start..start + len].copy_from_slice(&strip),
+            _ => missing.push(i),
+        }
+    }
+
+    // Consecutive missing intervals in chunks for the threads.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per_chunk = missing.len().div_ceil(threads * 3).max(4);
+    let mut chunks: Vec<Range<usize>> = Vec::new();
+    for &i in &missing {
+        match chunks.last_mut() {
+            Some(c) if c.end == i && c.len() < per_chunk => c.end += 1,
+            _ => chunks.push(i..i + 1),
+        }
+    }
+
+    // Every chunk is decoded straight into its part of the output.
     let mut parts = Vec::with_capacity(chunks.len());
     let mut rest = &mut out[..];
+    let mut rest_row = 0;
     for r in &chunks {
-        let (part, tail) = rest.split_at_mut(jpeg.out_rows(r, den) * row_len);
+        let skip = (offset(r.start) - rest_row) * row_len;
+        let (_, tail) = rest.split_at_mut(skip);
+        let rows = offset(r.end - 1) + rows_of(r.end - 1) - offset(r.start);
+        let (part, tail) = tail.split_at_mut(rows * row_len);
         parts.push(Mutex::new(part));
         rest = tail;
+        rest_row = offset(r.start) + rows;
     }
 
     let failed = AtomicBool::new(false);
@@ -119,6 +162,19 @@ pub(crate) fn decode(
     drop(parts);
     if failed.load(Ordering::Relaxed) {
         return None;
+    }
+    if let Some(cache) = cache {
+        let strips = missing
+            .iter()
+            .map(|&i| {
+                let start = offset(i) * row_len;
+                (
+                    strip_key(i),
+                    out[start..start + rows_of(i) * row_len].to_vec(),
+                )
+            })
+            .collect();
+        cache.put_strips(strips);
     }
     let out_height = out_height as u32;
 
@@ -407,7 +463,7 @@ mod tests {
     const H: u16 = 1800;
 
     /// A busy test image (so that every block has AC coefficients) as JPEG
-    /// with one restart interval per MCU row.
+    /// with one restart interval per MCU row (`mcu` = 0: no restart markers).
     fn jpeg(components: usize, sampling: SamplingFactor, mcu: u16) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(W as usize * H as usize * components);
         for y in 0..H as u32 {
@@ -421,7 +477,9 @@ mod tests {
         let mut out = Vec::new();
         let mut encoder = Encoder::new(&mut out, 85);
         encoder.set_sampling_factor(sampling);
-        encoder.set_restart_interval(W.div_ceil(mcu));
+        if mcu > 0 {
+            encoder.set_restart_interval(W.div_ceil(mcu));
+        }
         let color = if components == 3 {
             ColorType::Rgb
         } else {
@@ -487,6 +545,32 @@ mod tests {
     #[test]
     fn rgb_444() {
         check(3, SamplingFactor::F_1_1, 8);
+    }
+
+    /// Without restart markers: only with a cache (transcoded once), then
+    /// identical to the regular decoder; the second call is served from the
+    /// cache.
+    #[test]
+    fn without_restart_markers() {
+        use crate::image_cache::ImageCache;
+        let data = jpeg(3, SamplingFactor::F_2_2, 0);
+        let dict = Dict::default();
+        let all = Some([0, 0, W as u32, H as u32]);
+        assert!(decode(&data, &dict, &params(3, all, None)).is_none());
+
+        let full = super::super::dct::decode(&data, &dict, &params(3, None, None)).unwrap();
+        let cache = ImageCache::new(1 << 28);
+        let with_cache = ImageDecodeParams {
+            cache: Some(cache.clone()),
+            ..params(3, all, None)
+        };
+        let first = decode(&data, &dict, &with_cache).unwrap();
+        assert!(first.data.as_ref() == full.data.as_ref());
+        let used = cache.usage();
+        assert!(used > W as usize * H as usize * 3);
+        let second = decode(&data, &dict, &with_cache).unwrap();
+        assert!(second.data.as_ref() == full.data.as_ref());
+        assert_eq!(cache.usage(), used, "second call should not add anything");
     }
 
     #[test]

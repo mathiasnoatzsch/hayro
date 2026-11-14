@@ -90,6 +90,7 @@ pub(crate) mod util;
 
 pub mod content;
 mod crypto;
+pub mod image_cache;
 pub mod metadata;
 pub mod object;
 pub mod page;

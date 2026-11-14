@@ -22,6 +22,7 @@ pub(crate) struct ImageXObject<'a> {
     pub(crate) stream: Stream<'a>,
     pub(crate) transfer_function: Option<ActiveTransferFunction>,
     pub(crate) warning_sink: WarningSinkFn,
+    pub(crate) image_cache: Option<hayro_syntax::image_cache::ImageCache>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,6 +126,7 @@ impl<'a> ImageXObject<'a> {
             interpolate,
             stream: stream.clone(),
             kind,
+            image_cache: None,
         })
     }
 
@@ -181,7 +183,9 @@ impl<'a> ImageXObject<'a> {
                 image_xobject: self.clone(),
             })
         } else {
-            Image::Raster(RasterImage(self.clone()))
+            let mut obj = self.clone();
+            obj.image_cache = context.settings.image_cache.clone();
+            Image::Raster(RasterImage(obj))
         };
 
         device.draw_image(

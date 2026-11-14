@@ -45,6 +45,7 @@ fn decode_context<'a>(
         target_dimension,
         width: obj.width(),
         height: obj.height(),
+        cache: region.and(obj.image_cache.clone()),
         region,
     };
 
