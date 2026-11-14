@@ -93,7 +93,14 @@ impl GlobalState {
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
             hinting_cache: cache.hinting_cache.clone(),
-            scaler: Scaler::new(image::RESAMPLING_FUNCTION),
+            scaler: {
+                let mut scaler = Scaler::new(image::RESAMPLING_FUNCTION);
+                if settings.partial_image_decoding {
+                    // Large images are downscaled on all cores.
+                    scaler.set_threading_policy(pic_scale::ThreadingPolicy::Adaptive);
+                }
+                scaler
+            },
             force_image_interpolation: settings.force_image_interpolation,
             aliasing_threshold: settings.aliasing_threshold,
             hinting: settings.hinting,

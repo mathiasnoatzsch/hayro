@@ -19,7 +19,7 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
@@ -82,7 +82,20 @@ pub(crate) fn decode(
         .map(|s| s..(s + per_chunk).min(last))
         .collect();
 
-    let results: Vec<Mutex<Option<Vec<u8>>>> = chunks.iter().map(|_| Mutex::new(None)).collect();
+    // Every chunk is decoded straight into its part of the output.
+    let out_width = w.div_ceil(den);
+    let row_len = out_width as usize * jpeg.components;
+    let out_height: usize = chunks.iter().map(|r| jpeg.out_rows(r, den)).sum();
+    let mut out = vec![0_u8; out_height * row_len];
+    let mut parts = Vec::with_capacity(chunks.len());
+    let mut rest = &mut out[..];
+    for r in &chunks {
+        let (part, tail) = rest.split_at_mut(jpeg.out_rows(r, den) * row_len);
+        parts.push(Mutex::new(part));
+        rest = tail;
+    }
+
+    let failed = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
     let workers = threads.min(chunks.len());
     std::thread::scope(|s| {
@@ -91,22 +104,23 @@ pub(crate) fn decode(
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(range) = chunks.get(i) else { break };
-                    let decoded = jpeg.decode_range(range.clone(), den);
-                    if let Ok(mut slot) = results[i].lock() {
-                        *slot = decoded;
+                    let ok = match parts[i].lock() {
+                        Ok(mut part) => jpeg.decode_range(range.clone(), den, &mut part).is_some(),
+                        Err(_) => false,
+                    };
+                    if !ok {
+                        failed.store(true, Ordering::Relaxed);
+                        break;
                     }
                 }
             });
         }
     });
-
-    let out_width = w.div_ceil(den);
-    let mut out = Vec::new();
-    for slot in results {
-        out.extend_from_slice(&slot.into_inner().ok()??);
+    drop(parts);
+    if failed.load(Ordering::Relaxed) {
+        return None;
     }
-    let row_len = out_width as usize * jpeg.components;
-    let out_height = (out.len() / row_len) as u32;
+    let out_height = out_height as u32;
 
     let row0 = first as u32 * rpi;
     let row1 = (last as u32 * rpi).min(h);
@@ -294,30 +308,36 @@ impl<'a> Layout<'a> {
         (out, rows)
     }
 
-    /// Decodes the restart intervals `range` at a scale of `1/den`.
+    /// Output rows for the restart intervals `range` at a scale of `1/den`.
+    fn out_rows(&self, range: &Range<usize>, den: u32) -> usize {
+        let rows = (range.end as u32 * self.rows_per_interval).min(self.height as u32)
+            - range.start as u32 * self.rows_per_interval;
+        rows.div_ceil(den) as usize
+    }
+
+    /// Decodes the restart intervals `range` at a scale of `1/den` into `out`.
     ///
     /// With vertical chroma subsampling, decoders interpolate chroma across
     /// MCU rows. So one interval of context is decoded above and below and
     /// cut off again; the result then matches a full decode exactly.
-    fn decode_range(&self, range: Range<usize>, den: u32) -> Option<Vec<u8>> {
+    fn decode_range(&self, range: Range<usize>, den: u32, out: &mut [u8]) -> Option<()> {
         let context = usize::from(self.rows_per_interval > 8);
         let before = context.min(range.start);
         let after = context.min(self.intervals.len() - range.end);
+        let wanted_rows = self.out_rows(&range, den);
         let (jpeg, rows) = self.mini_jpeg(range.start - before..range.end + after);
 
         let out_width = (self.width as u32).div_ceil(den) as usize;
         let out_rows = (rows as u32).div_ceil(den) as usize;
         let row_len = out_width * self.components;
-        let expected = row_len * out_rows;
-
-        // Rows of the context before (a multiple of `den`, see `decode`) and
-        // of the wanted range.
+        // Rows of the context before (a multiple of `den`, see `decode`).
         let skip = before * (self.rows_per_interval / den) as usize;
-        let wanted_rows = ((range.end as u32 * self.rows_per_interval).min(self.height as u32)
-            - range.start as u32 * self.rows_per_interval)
-            .div_ceil(den) as usize;
+        if out.len() != wanted_rows * row_len || skip + wanted_rows > out_rows {
+            return None;
+        }
+        let direct = before == 0 && after == 0;
 
-        let decoded = if den == 1 {
+        if den == 1 {
             let colorspace = if self.components == 3 {
                 ColorSpace::RGB
             } else {
@@ -327,9 +347,21 @@ impl<'a> Layout<'a> {
                 .set_max_width(u16::MAX as usize)
                 .set_max_height(u16::MAX as usize)
                 .jpeg_set_out_colorspace(colorspace);
-            zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&jpeg[..]), options)
-                .decode()
-                .ok()?
+            let mut decoder =
+                zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&jpeg[..]), options);
+            if direct {
+                decoder.decode_headers().ok()?;
+                if decoder.output_buffer_size()? != out.len() {
+                    return None;
+                }
+                decoder.decode_into(out).ok()?;
+            } else {
+                let decoded = decoder.decode().ok()?;
+                if decoded.len() != out_rows * row_len {
+                    return None;
+                }
+                out.copy_from_slice(&decoded[skip * row_len..(skip + wanted_rows) * row_len]);
+            }
         } else {
             let mut decoder = jpeg_decoder::Decoder::new(&jpeg[..]);
             let (w, h) = decoder.scale(out_width as u16, out_rows as u16).ok()?;
@@ -342,18 +374,12 @@ impl<'a> Layout<'a> {
                 (self.components, format),
                 (3, jpeg_decoder::PixelFormat::RGB24) | (1, jpeg_decoder::PixelFormat::L8)
             );
-            if !ok {
+            if !ok || pixels.len() != out_rows * row_len {
                 return None;
             }
-            pixels
-        };
-        if decoded.len() != expected || skip + wanted_rows > out_rows {
-            return None;
+            out.copy_from_slice(&pixels[skip * row_len..(skip + wanted_rows) * row_len]);
         }
-        if before == 0 && after == 0 {
-            return Some(decoded);
-        }
-        Some(decoded[skip * row_len..(skip + wanted_rows) * row_len].to_vec())
+        Some(())
     }
 }
 
