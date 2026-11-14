@@ -17,6 +17,11 @@ pub(crate) fn decode(
         return None;
     }
 
+    #[cfg(feature = "std")]
+    if let Some(result) = super::dct_strips::decode(data, params, image_params) {
+        return Some(result);
+    }
+
     // Some PDFs have weird JPEGs where the JPEG metadata is completely wrong
     // (for example indicating that one of the dimensions is u16::MAX), but the
     // metadata in the PDF image dictionary is correct. Therefore, we first
@@ -90,6 +95,7 @@ pub(crate) fn decode(
         bits_per_component: 8,
         width,
         height,
+        region: None,
     };
 
     Some(FilterResult {
